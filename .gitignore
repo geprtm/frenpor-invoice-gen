@@ -1,0 +1,7 @@
+.DS_Store
+ios/FrenProInvoice.xcodeproj/
+ios/Info.plist
+ios/build/
+ios/Payload/
+ios/WebAssets/
+ios/*.ipa

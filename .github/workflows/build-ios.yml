@@ -1,0 +1,63 @@
+name: Build iOS IPA (FREN PRO Invoice)
+
+on:
+  push:
+    branches:
+      - main
+      - ios-app
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Sync web assets into iOS bundle
+        run: |
+          chmod +x ios/sync-web.sh
+          ./ios/sync-web.sh
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app (.app)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project FrenProInvoice.xcodeproj \
+            -scheme FrenProInvoice \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA for Sideloading
+        working-directory: ios
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/FrenProInvoice.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: $APP_PATH not found!"
+            exit 1
+          fi
+          rm -rf Payload FREN-PRO-Invoice.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry FREN-PRO-Invoice.ipa Payload
+          ls -lh FREN-PRO-Invoice.ipa
+
+      - name: Upload FREN-PRO-Invoice.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FREN-PRO-Invoice-ipa
+          path: ios/FREN-PRO-Invoice.ipa
+          retention-days: 90
