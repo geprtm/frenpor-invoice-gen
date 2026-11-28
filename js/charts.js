@@ -168,10 +168,77 @@
         `;
     }
 
+    /**
+     * Grafik Batang Omset Bulanan (Omset Invoice + Pemasukan Lain, tanpa Pengeluaran).
+     */
+    function renderRevenueBarSVG(trends, opts) {
+        const options = opts || {};
+        const data = Array.isArray(trends) ? trends : [];
+        if (data.length === 0) {
+            return '<div class="text-center py-6 text-[11.5px] t-muted">Belum ada data grafik omset</div>';
+        }
+
+        const W = 320;
+        const H = 152;
+        const padL = 10;
+        const padR = 10;
+        const padT = 18;
+        const padB = 26;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const maxVal = Math.max(
+            1,
+            ...data.map((d) => Number(d.totalOmset) || ((Number(d.invoiceOmzet) || 0) + (Number(d.manualIncome) || 0)))
+        );
+
+        const groupW = plotW / data.length;
+        const barW = Math.max(10, Math.min(24, groupW * 0.54));
+
+        const gridLines = [0, 0.5, 1].map((ratio) => {
+            const y = padT + plotH * (1 - ratio);
+            return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--fp-border-subtle)" stroke-dasharray="${ratio === 0 ? '' : '3 3'}" stroke-width="1"/>`;
+        }).join('');
+
+        const bars = data.map((d, idx) => {
+            const invVal = Math.max(0, Number(d.invoiceOmzet) || 0);
+            const incVal = Math.max(0, Number(d.manualIncome) || 0);
+            const totVal = Math.max(invVal + incVal, Number(d.totalOmset) || 0);
+            const totH = totVal > 0 ? Math.max(4, (totVal / maxVal) * plotH) : 0;
+            const incH = totVal > 0 ? (incVal / totVal) * totH : 0;
+            const invH = Math.max(0, totH - incH);
+
+            const cx = padL + groupW * idx + groupW / 2;
+            const x = cx - barW / 2;
+            const yBottom = padT + plotH;
+            const yInv = yBottom - invH;
+            const yInc = yBottom - totH;
+            const topLabel = (!options.hideNominal && totVal > 0 && data.length <= 6)
+                ? `<text x="${cx.toFixed(1)}" y="${Math.max(11, yInc - 5).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--fp-text-secondary)">${esc(shortRp(totVal))}</text>`
+                : '';
+
+            return `
+                <g>
+                    ${invH > 0 ? `<rect x="${x.toFixed(1)}" y="${yInv.toFixed(1)}" width="${barW.toFixed(1)}" height="${invH.toFixed(1)}" rx="4" fill="var(--fp-text-primary)" opacity="0.86"><title>${esc(shortMonth(d.monthKey))} Omset Invoice: Rp ${esc(shortRp(invVal))}</title></rect>` : ''}
+                    ${incH > 0 ? `<rect x="${x.toFixed(1)}" y="${yInc.toFixed(1)}" width="${barW.toFixed(1)}" height="${incH.toFixed(1)}" rx="4" fill="var(--fp-green)" opacity="0.95"><title>${esc(shortMonth(d.monthKey))} Pemasukan Lain: Rp ${esc(shortRp(incVal))}</title></rect>` : ''}
+                    ${topLabel}
+                    <text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--fp-text-muted)">${esc(shortMonth(d.monthKey))}</text>
+                </g>
+            `;
+        }).join('');
+
+        return `
+            <svg viewBox="0 0 ${W} ${H}" class="w-full h-auto block" role="img" aria-label="${esc(options.ariaLabel || 'Grafik Tren Omset Bulanan')}">
+                ${gridLines}
+                ${bars}
+            </svg>
+        `;
+    }
+
     global.FrenProCharts = {
         shortRp,
         shortMonth,
         renderIncomeExpenseBarSVG,
+        renderRevenueBarSVG,
         renderCategoryDonutSVG,
         renderBudgetBarHTML
     };

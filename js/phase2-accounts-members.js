@@ -513,7 +513,7 @@
        RENDER SCREEN: REKENING (#view-accounts)
        ======================================================================= */
     function renderAccountsScreen() {
-        if (!global.FrenProFinance) return;
+        if (!global.FrenProFinance || !document.getElementById('accounts-list')) return;
         const hideNom = appBridge && appBridge.getHideNominal ? appBridge.getHideNominal() : false;
         const legacyIncs = appBridge && appBridge.getIncomes ? appBridge.getIncomes() : [];
         const allBalances = global.FrenProFinance.computeAccountBalances(accounts, transactions, legacyIncs);
@@ -1462,6 +1462,59 @@
         renderAnalysisPreviewScreen,
         getStateSnapshot: () => ({ accounts, categories, transactions, invoicePayments, budgets }),
         getAccounts: () => accounts,
+        ensureDefaultAccount: async () => {
+            const active = accounts.find((a) => a && a.isActive !== false);
+            if (active) return active;
+            const ws = syncManager ? syncManager.getWorkspace() : null;
+            const user = appBridge && appBridge.getUser ? appBridge.getUser() : null;
+            const actor = appBridge && appBridge.getActorName ? appBridge.getActorName() : '';
+            const wsId = ws && ws.id ? ws.id : 'local';
+            const accId = 'acc_default_' + wsId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+            const existing = accounts.find((a) => a && a.id === accId);
+            if (existing) {
+                existing.isActive = true;
+                persistAccounts();
+                return existing;
+            }
+            const defaultAcc = {
+                id: accId,
+                workspaceId: wsId,
+                name: 'Kas Utama',
+                provider: 'Kas',
+                accountNumber: '',
+                accountType: 'cash',
+                workspaceScope: 'business',
+                initialBalance: 0,
+                initialBalanceDate: todayISO(),
+                isActive: true,
+                note: 'Rekening otomatis penerimaan omset',
+                version: 1
+            };
+            accounts.push(defaultAcc);
+            persistAccounts();
+            const sb = appBridge && appBridge.getSupabase ? appBridge.getSupabase() : null;
+            if (sb && ws && user) {
+                try {
+                    await sb.from('accounts').upsert({
+                        id: defaultAcc.id,
+                        workspace_id: ws.id,
+                        name: defaultAcc.name,
+                        provider: defaultAcc.provider,
+                        account_number: '',
+                        account_type: 'cash',
+                        workspace_scope: 'business',
+                        initial_balance: 0,
+                        initial_balance_date: defaultAcc.initialBalanceDate,
+                        is_active: true,
+                        note: defaultAcc.note,
+                        created_by_name: actor,
+                        updated_by_name: actor,
+                        version: 1
+                    }, { onConflict: 'id' });
+                } catch (e) {}
+            }
+            return defaultAcc;
+        },
         getCategories: () => categories,
         getTransactions: () => transactions,
         getInvoicePayments: () => invoicePayments,

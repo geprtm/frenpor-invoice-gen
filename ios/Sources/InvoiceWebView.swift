@@ -30,13 +30,36 @@ struct InvoiceWebView: UIViewRepresentable {
         let weakHandler = WeakScriptMessageHandler(delegate: context.coordinator)
         contentController.add(weakHandler, name: "frenProNative")
 
+        let persistedKV = UserDefaults.standard.dictionary(forKey: "frenpro_web_kv_v1") as? [String: String] ?? [:]
+        var restoreJS = ""
+        if !persistedKV.isEmpty,
+           let jsonData = try? JSONSerialization.data(withJSONObject: persistedKV, options: []),
+           let jsonStr = String(data: jsonData, encoding: .utf8) {
+            restoreJS = """
+            (function () {
+                try {
+                    var kv = \(jsonStr);
+                    for (var k in kv) {
+                        if (Object.prototype.hasOwnProperty.call(kv, k) && typeof kv[k] === 'string') {
+                            if (!localStorage.getItem(k)) {
+                                localStorage.setItem(k, kv[k]);
+                            }
+                        }
+                    }
+                } catch (e) {}
+            })();
+            """
+        }
+
         let bridgeScript = """
         window.__FRENPRO_IOS__ = true;
+        \(restoreJS)
         window.print = function () {
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.frenProNative) {
                 window.webkit.messageHandlers.frenProNative.postMessage({
                     action: 'exportPDF',
-                    filename: window.__FRENPRO_NEXT_PDF_NAME__ || 'FREN-PRO-Invoice.pdf'
+                    filename: window.__FRENPRO_NEXT_PDF_NAME__ || 'FREN-PRO-Invoice.pdf',
+                    singlePage: !!window.__FRENPRO_PDF_SINGLE_PAGE__
                 });
             }
         };
@@ -57,9 +80,14 @@ struct InvoiceWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .clear
+        webView.allowsBackForwardNavigationGestures = false
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.scrollView.bounces = true
+        webView.scrollView.bounces = false
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.decelerationRate = .normal
+        webView.scrollView.showsVerticalScrollIndicator = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
 
         context.coordinator.webView = webView
 
@@ -107,7 +135,8 @@ struct InvoiceWebView: UIViewRepresentable {
             switch action {
             case "exportPDF":
                 let filename = (body["filename"] as? String) ?? "FREN-PRO-Invoice.pdf"
-                exportCurrentPageToPDF(filename: filename)
+                let singlePage = (body["singlePage"] as? Bool) ?? false
+                exportCurrentPageToPDF(filename: filename, singlePage: singlePage)
             case "printDialog":
                 openSystemPrintDialog()
             case "shareFile":
@@ -139,8 +168,62 @@ struct InvoiceWebView: UIViewRepresentable {
             case "authenticateBiometric":
                 let reason = (body["reason"] as? String) ?? "Verifikasi Face ID untuk masuk ke FREN PRO"
                 authenticateWithBiometrics(reason: reason)
+            case "saveKV":
+                if let entries = body["entries"] as? [String: String] {
+                    var current = UserDefaults.standard.dictionary(forKey: "frenpro_web_kv_v1") as? [String: String] ?? [:]
+                    for (k, v) in entries {
+                        current[k] = v
+                    }
+                    UserDefaults.standard.set(current, forKey: "frenpro_web_kv_v1")
+                }
+            case "removeKV":
+                if let keys = body["keys"] as? [String] {
+                    var current = UserDefaults.standard.dictionary(forKey: "frenpro_web_kv_v1") as? [String: String] ?? [:]
+                    for k in keys {
+                        current.removeValue(forKey: k)
+                    }
+                    UserDefaults.standard.set(current, forKey: "frenpro_web_kv_v1")
+                }
+            case "haptic":
+                let style = (body["style"] as? String) ?? "light"
+                triggerHaptic(style: style)
             default:
                 break
+            }
+        }
+
+        private func triggerHaptic(style: String) {
+            DispatchQueue.main.async {
+                switch style {
+                case "selection":
+                    let gen = UISelectionFeedbackGenerator()
+                    gen.prepare()
+                    gen.selectionChanged()
+                case "medium":
+                    let gen = UIImpactFeedbackGenerator(style: .medium)
+                    gen.prepare()
+                    gen.impactOccurred()
+                case "heavy":
+                    let gen = UIImpactFeedbackGenerator(style: .heavy)
+                    gen.prepare()
+                    gen.impactOccurred()
+                case "success":
+                    let gen = UINotificationFeedbackGenerator()
+                    gen.prepare()
+                    gen.notificationOccurred(.success)
+                case "warning":
+                    let gen = UINotificationFeedbackGenerator()
+                    gen.prepare()
+                    gen.notificationOccurred(.warning)
+                case "error":
+                    let gen = UINotificationFeedbackGenerator()
+                    gen.prepare()
+                    gen.notificationOccurred(.error)
+                default:
+                    let gen = UIImpactFeedbackGenerator(style: .light)
+                    gen.prepare()
+                    gen.impactOccurred()
+                }
             }
         }
 
@@ -223,22 +306,24 @@ struct InvoiceWebView: UIViewRepresentable {
             return cleaned
         }
 
-        private func exportCurrentPageToPDF(filename: String) {
+        private func exportCurrentPageToPDF(filename: String, singlePage: Bool = false) {
             guard let webView = self.webView else { return }
             let safeName = sanitizeFilename(filename, defaultExt: "pdf")
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                let a4Width: CGFloat = 595.2   // 210mm at 72 dpi
-                let a4Height: CGFloat = 841.8  // 297mm at 72 dpi
+                let a4Width: CGFloat = 595.28   // 210mm exact at 72 dpi
+                let a4Height: CGFloat = 841.89  // 297mm exact at 72 dpi
                 let paperRect = CGRect(x: 0, y: 0, width: a4Width, height: a4Height)
 
                 let renderer = UIPrintPageRenderer()
                 let formatter = webView.viewPrintFormatter()
+                formatter.perPageContentInsets = .zero
                 renderer.addPrintFormatter(formatter, startingAtPageAt: 0)
                 renderer.setValue(NSValue(cgRect: paperRect), forKey: "paperRect")
                 renderer.setValue(NSValue(cgRect: paperRect), forKey: "printableRect")
 
-                let pageCount = max(renderer.numberOfPages, 1)
+                let rawPages = max(renderer.numberOfPages, 1)
+                let pageCount = singlePage ? 1 : rawPages
                 renderer.prepare(forDrawingPages: NSRange(location: 0, length: pageCount))
 
                 let pdfData = NSMutableData()

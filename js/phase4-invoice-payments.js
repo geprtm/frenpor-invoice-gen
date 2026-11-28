@@ -40,6 +40,35 @@
         return sign + 'Rp ' + Math.abs(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
     }
 
+    function formatDigitsIDR(v) {
+        const n = Math.max(0, Math.round(Number(v) || 0));
+        return n > 0 ? n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.') : '';
+    }
+
+    function parseAmountInput(raw) {
+        if (raw == null) return 0;
+        const cleaned = String(raw).replace(/[^\d]/g, '');
+        if (!cleaned) return 0;
+        const n = parseInt(cleaned, 10);
+        return Number.isFinite(n) ? n : 0;
+    }
+
+    function haptic(style) {
+        if (typeof global.__fpHaptic === 'function') global.__fpHaptic(style || 'light');
+    }
+
+    function showModal(el) {
+        if (!el) return;
+        if (typeof global.__fpOpenModal === 'function') global.__fpOpenModal(el);
+        else el.classList.remove('hidden');
+    }
+
+    function hideModal(el) {
+        if (!el) return;
+        if (typeof global.__fpCloseModal === 'function') global.__fpCloseModal(el);
+        else el.classList.add('hidden');
+    }
+
     function genId(prefix) {
         return (prefix || 'invpay_') + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
     }
@@ -187,35 +216,25 @@
                 settledBanner.textContent = `Invoice ini telah dibatalkan (VOID): ${inv.voidReason || 'Tanpa keterangan'}`;
                 settledBanner.classList.remove('hidden');
             } else if (meta.remaining <= 0 && meta.grandTotal > 0) {
-                settledBanner.textContent = 'Invoice ini sudah LUNAS 100%. Seluruh kas telah tercatat otomatis ke Rekening & Transaksi.';
+                settledBanner.textContent = 'Invoice ini sudah LUNAS 100%. Seluruh pembayaran tercatat otomatis ke Omset & Riwayat Pembayaran.';
                 settledBanner.classList.remove('hidden');
             } else {
                 settledBanner.classList.add('hidden');
             }
         }
 
-        // Populate rekening aktif & metode
+        // Populate metode & nominal awal (rekening aktif dikelola otomatis di latar belakang)
         if (canAdd) {
-            const activeAccs = mod.getAccounts().filter((a) => a.isActive);
-            const accSel = document.getElementById('invpay-account');
-            if (accSel) {
-                const prevVal = accSel.value;
-                if (activeAccs.length === 0) {
-                    accSel.innerHTML = '<option value="">— Buat rekening aktif dulu di tab Rekening —</option>';
-                } else {
-                    accSel.innerHTML = activeAccs.map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (${a.workspaceScope === 'personal' ? 'Personal' : 'Bisnis'})</option>`).join('');
-                    if (prevVal && activeAccs.some((a) => a.id === prevVal)) accSel.value = prevVal;
-                }
-            }
             const methodSel = document.getElementById('invpay-method');
             if (methodSel && methodSel.options.length === 0) {
                 methodSel.innerHTML = PAYMENT_METHODS.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
             }
             const amtInput = document.getElementById('invpay-amount');
             if (amtInput) {
-                amtInput.max = String(meta.remaining);
-                if (!amtInput.value || Number(amtInput.value) > meta.remaining) {
-                    amtInput.value = String(meta.remaining);
+                amtInput.removeAttribute('max');
+                const currentAmt = parseAmountInput(amtInput.value);
+                if (!currentAmt || currentAmt > meta.remaining) {
+                    amtInput.value = formatDigitsIDR(meta.remaining);
                 }
             }
             const dateInput = document.getElementById('invpay-date');
@@ -223,7 +242,6 @@
         }
 
         // Riwayat pembayaran
-        const accMap = new Map(mod.getAccounts().map((a) => [a.id, a.name]));
         const allowVoidPay = canVoidPayment();
         const histEl = document.getElementById('invpay-history-list');
         if (histEl) {
@@ -242,7 +260,7 @@
                                         <span class="text-[11px] font-bold t-primary">${esc(p.paymentDate)}</span>
                                     </div>
                                     <div class="text-[10.5px] t-muted mt-0.5 truncate">
-                                        ${esc(accMap.get(p.accountId) || 'Rekening')} · ${esc(p.paymentMethod || 'Transfer')}${p.createdByName ? ' · ' + esc(p.createdByName) : ''}
+                                        ${esc(p.paymentMethod || 'Transfer Bank')}${p.createdByName ? ' · ' + esc(p.createdByName) : ''}
                                     </div>
                                     ${p.note ? `<div class="text-[10.5px] t-secondary mt-0.5">${esc(p.note)}</div>` : ''}
                                     ${isVoid && p.voidReason ? `<div class="text-[10px] t-amber mt-0.5">Alasan VOID: ${esc(p.voidReason)}</div>` : ''}
@@ -290,7 +308,8 @@
         if (typeEl) typeEl.value = 'full';
 
         renderInvoicePaymentModal();
-        document.getElementById('invoice-payment-modal').classList.remove('hidden');
+        haptic('light');
+        showModal(document.getElementById('invoice-payment-modal'));
     }
 
     async function submitInvoicePayment(e) {
@@ -303,23 +322,30 @@
         if (!inv) return;
 
         const meta = getInvoiceStatusMeta(inv);
-        if (meta.isVoid) { appBridge.showToast('Invoice sudah dibatalkan (VOID)'); return; }
+        if (meta.isVoid) { haptic('error'); appBridge.showToast('Invoice sudah dibatalkan (VOID)'); return; }
 
         const paymentType = document.getElementById('invpay-type').value || 'partial';
-        const amount = Number(document.getElementById('invpay-amount').value) || 0;
+        const amount = parseAmountInput(document.getElementById('invpay-amount').value);
         const paymentDate = document.getElementById('invpay-date').value || todayISO();
-        const accountId = document.getElementById('invpay-account').value;
         const paymentMethod = document.getElementById('invpay-method').value || 'Transfer Bank';
         const note = document.getElementById('invpay-note').value.trim();
 
-        if (amount <= 0) { appBridge.showToast('Nominal pembayaran harus lebih dari 0'); return; }
+        if (amount <= 0) {
+            haptic('error');
+            appBridge.showToast('Masukkan nominal pembayaran yang valid');
+            return;
+        }
         if (amount > meta.remaining) {
+            haptic('error');
             appBridge.showToast(`Nominal melebihi sisa piutang (${fmtIDR(meta.remaining)})`);
             return;
         }
-        if (!accountId) { appBridge.showToast('Pilih rekening penerima yang aktif'); return; }
-        const acc = mod.getAccounts().find((a) => a.id === accountId && a.isActive);
-        if (!acc) { appBridge.showToast('Rekening penerima harus berstatus aktif'); return; }
+
+        // Pastikan rekening aktif tersedia otomatis di latar belakang (untuk konsistensi FK server)
+        const acc = typeof mod.ensureDefaultAccount === 'function'
+            ? await mod.ensureDefaultAccount()
+            : mod.getAccounts().find((a) => a && a.isActive !== false);
+        const accountId = acc ? acc.id : 'acc_default_local';
 
         const ws = sm ? sm.getWorkspace() : null;
         const user = appBridge.getUser ? appBridge.getUser() : null;
@@ -419,13 +445,14 @@
         }
 
         if (appBridge.emitNotification) {
-            appBridge.emitNotification('invoice', `${payLabel} Invoice ${inv.invNo}`, `Masuk ke ${acc.name}`, amount, inv.id);
+            appBridge.emitNotification('invoice', `${payLabel} Invoice ${inv.invNo}`, `${paymentMethod}`, amount, inv.id);
         }
 
         document.getElementById('invpay-amount').value = '';
         document.getElementById('invpay-note').value = '';
+        haptic('success');
         refreshInvoicePaymentUI();
-        appBridge.showToast(`${payLabel} tercatat & otomatis masuk ke ${acc.name}`);
+        appBridge.showToast(`${payLabel} berhasil disimpan ke Omset`);
     }
 
     async function submitVoidInvoicePayment(e) {
@@ -434,6 +461,7 @@
         const sm = getSyncManager();
         if (!mod || !appBridge || !voidingPaymentId) return;
         if (!canVoidPayment()) {
+            haptic('error');
             appBridge.showToast('Hanya Owner dan Admin yang dapat melakukan VOID pembayaran invoice');
             return;
         }
@@ -441,7 +469,7 @@
         const prev = mod.getInvoicePayments().find((p) => p.id === voidingPaymentId);
         if (!prev || prev.status === 'void') return;
         const reason = document.getElementById('invpay-void-pay-reason').value.trim();
-        if (!reason) { appBridge.showToast('Alasan VOID pembayaran wajib diisi'); return; }
+        if (!reason) { haptic('error'); appBridge.showToast('Alasan VOID pembayaran wajib diisi'); return; }
 
         const ws = sm ? sm.getWorkspace() : null;
         const user = appBridge.getUser ? appBridge.getUser() : null;
@@ -499,8 +527,9 @@
         voidingPaymentId = '';
         document.getElementById('invpay-void-pay-reason').value = '';
         document.getElementById('invpay-void-pay-panel').classList.add('hidden');
+        haptic('success');
         refreshInvoicePaymentUI();
-        appBridge.showToast('Pembayaran di-VOID; saldo rekening & piutang dikoreksi otomatis');
+        appBridge.showToast('Pembayaran di-VOID; status & sisa piutang dikoreksi otomatis');
     }
 
     async function submitVoidInvoice(e) {
@@ -512,11 +541,12 @@
         if (!inv) return;
 
         if (hasActivePostedPayments(inv.id)) {
+            haptic('error');
             appBridge.showToast('VOID seluruh pembayaran aktif di atas terlebih dahulu sebelum membatalkan invoice');
             return;
         }
         const reason = document.getElementById('invpay-void-inv-reason').value.trim();
-        if (!reason) { appBridge.showToast('Alasan pembatalan invoice wajib diisi'); return; }
+        if (!reason) { haptic('error'); appBridge.showToast('Alasan pembatalan invoice wajib diisi'); return; }
 
         const nowISO = new Date().toISOString();
         const baseVersion = Number(inv.version) || 1;
@@ -552,16 +582,21 @@
 
         document.getElementById('invpay-void-inv-reason').value = '';
         document.getElementById('invpay-void-inv-panel').classList.add('hidden');
+        haptic('success');
         refreshInvoicePaymentUI();
         appBridge.showToast(`Invoice ${inv.invNo} dibatalkan (VOID)`);
     }
 
     function refreshInvoicePaymentUI() {
-        if (activeInvoiceId && !document.getElementById('invoice-payment-modal').classList.contains('hidden')) {
+        const modalEl = document.getElementById('invoice-payment-modal');
+        if (activeInvoiceId && modalEl && !modalEl.classList.contains('hidden')) {
             renderInvoicePaymentModal();
         }
         if (appBridge && appBridge.renderMonthlyReport) appBridge.renderMonthlyReport();
         if (appBridge && appBridge.renderHomeDashboard) appBridge.renderHomeDashboard();
+        if (global.FrenProPhase5 && typeof global.FrenProPhase5.renderAnalysisScreen === 'function') {
+            global.FrenProPhase5.renderAnalysisScreen();
+        }
     }
 
     /* =======================================================================
@@ -583,8 +618,18 @@
         bindClick('btn-close-invpay-modal', () => {
             activeInvoiceId = '';
             voidingPaymentId = '';
-            document.getElementById('invoice-payment-modal').classList.add('hidden');
+            haptic('light');
+            hideModal(document.getElementById('invoice-payment-modal'));
         });
+
+        // Live format ribuan pada kolom Nominal agar bebas dari error validasi step browser
+        const amtInput = document.getElementById('invpay-amount');
+        if (amtInput) {
+            amtInput.addEventListener('input', () => {
+                const digits = parseAmountInput(amtInput.value);
+                amtInput.value = digits > 0 ? formatDigitsIDR(digits) : '';
+            });
+        }
 
         // Quick fill DP 50% & Lunasi Sisa
         bindClick('btn-invpay-fill-dp', () => {
@@ -593,14 +638,16 @@
             const meta = getInvoiceStatusMeta(inv);
             const half = Math.round(meta.remaining / 2);
             document.getElementById('invpay-type').value = 'dp';
-            document.getElementById('invpay-amount').value = String(Math.max(1, half));
+            document.getElementById('invpay-amount').value = formatDigitsIDR(Math.max(1, half));
+            haptic('selection');
         });
         bindClick('btn-invpay-fill-full', () => {
             const inv = (appBridge.getInvoices() || []).find((i) => i.id === activeInvoiceId);
             if (!inv) return;
             const meta = getInvoiceStatusMeta(inv);
             document.getElementById('invpay-type').value = 'full';
-            document.getElementById('invpay-amount').value = String(meta.remaining);
+            document.getElementById('invpay-amount').value = formatDigitsIDR(meta.remaining);
+            haptic('selection');
         });
 
         const payForm = document.getElementById('invpay-form');
@@ -615,6 +662,7 @@
                 voidingPaymentId = btn.getAttribute('data-void-pay-id');
                 document.getElementById('invpay-void-pay-reason').value = '';
                 document.getElementById('invpay-void-pay-panel').classList.remove('hidden');
+                haptic('light');
             });
         }
 
@@ -627,6 +675,7 @@
 
         bindClick('btn-invpay-toggle-void-inv', () => {
             document.getElementById('invpay-void-inv-panel').classList.toggle('hidden');
+            haptic('light');
         });
         const voidInvForm = document.getElementById('invpay-void-inv-form');
         if (voidInvForm) voidInvForm.addEventListener('submit', submitVoidInvoice);
@@ -638,7 +687,7 @@
                 if (e.target && e.target.id === 'invoice-payment-modal') {
                     activeInvoiceId = '';
                     voidingPaymentId = '';
-                    modalEl.classList.add('hidden');
+                    hideModal(modalEl);
                 }
             });
         }

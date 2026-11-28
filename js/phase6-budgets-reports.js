@@ -622,39 +622,6 @@
         }
     }
 
-    /* =======================================================================
-       3. BACKUP & RESTORE JSON v2 (KOMPATIBEL PENUH v1 + v2)
-       ======================================================================= */
-    function exportBackupJSONv2() {
-        const mod = p2();
-        if (!mod || !appBridge || !appBridge.shareOrDownload) return;
-        const snap = mod.getStateSnapshot();
-        const payload = JSON.stringify({
-            app: 'FREN PRO Finance',
-            schemaVersion: 2,
-            exportedAt: new Date().toISOString(),
-            invoices: appBridge.getInvoices ? appBridge.getInvoices() : [],
-            incomes: appBridge.getIncomes ? appBridge.getIncomes() : [],
-            accounts: snap.accounts,
-            categories: snap.categories,
-            transactions: snap.transactions,
-            invoicePayments: snap.invoicePayments,
-            budgets: snap.budgets
-        }, null, 2);
-        const tag = new Date().toISOString().slice(0, 10);
-        appBridge.shareOrDownload(`fren-pro-backup-v2-${tag}.json`, payload, 'application/json');
-        appBridge.showToast('Backup JSON v2 lengkap siap disimpan');
-    }
-
-    function restoreBackupJSON(rawText) {
-        const mod = p2();
-        const parsed = JSON.parse(String(rawText || '{}'));
-        const legacyRes = appBridge && appBridge.importLegacyBundle ? appBridge.importLegacyBundle(parsed) : { invoices: 0, incomes: 0 };
-        const v2Res = mod && mod.importFinanceBundle ? mod.importFinanceBundle(parsed) : { accounts: 0, categories: 0, transactions: 0, invoicePayments: 0, budgets: 0 };
-        if (appBridge && appBridge.renderAll) appBridge.renderAll();
-        return Object.assign({}, legacyRes, v2Res);
-    }
-
     function renderPhase6Views() {
         renderBudgetsScreen();
         renderReportsScreen();
@@ -716,26 +683,6 @@
 
         bindClick('btn-finrep-pdf', printCurrentReportPDF);
         bindClick('btn-finrep-csv', exportCurrentReportCSV);
-        bindClick('btn-finrep-backup-v2', exportBackupJSONv2);
-
-        const restoreInput = document.getElementById('input-finrep-restore-v2');
-        if (restoreInput) {
-            restoreInput.addEventListener('change', (e) => {
-                const file = e.target.files && e.target.files[0];
-                if (!file) return;
-                const reader = new FileReader();
-                reader.onload = () => {
-                    try {
-                        const res = restoreBackupJSON(reader.result);
-                        appBridge.showToast(`Restore OK: ${res.invoices} inv, ${res.accounts} rek, ${res.transactions} trx, ${res.budgets} bdg`);
-                    } catch (err) {
-                        appBridge.showToast('Format file backup JSON tidak valid');
-                    }
-                    e.target.value = '';
-                };
-                reader.readAsText(file);
-            });
-        }
 
         renderPhase6Views();
     }
@@ -746,8 +693,6 @@
         renderBudgetsScreen,
         renderReportsScreen,
         buildReportData,
-        exportBackupJSONv2,
-        restoreBackupJSON,
         openBudgetFormModal,
         REPORT_TYPES
     };

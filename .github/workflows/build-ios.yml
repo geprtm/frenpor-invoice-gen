@@ -1,4 +1,4 @@
-name: Build iOS IPA (FREN PRO Invoice)
+name: Build iOS IPA (Fren Pro v2.0)
 
 on:
   push:
@@ -49,15 +49,15 @@ jobs:
             echo "Error: $APP_PATH not found!"
             exit 1
           fi
-          rm -rf Payload FREN-PRO-Invoice.ipa
+          rm -rf Payload Fren-Pro-v2.0.ipa FREN-PRO-Invoice.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -qry FREN-PRO-Invoice.ipa Payload
-          ls -lh FREN-PRO-Invoice.ipa
+          zip -qry Fren-Pro-v2.0.ipa Payload
+          ls -lh Fren-Pro-v2.0.ipa
 
-      - name: Upload FREN-PRO-Invoice.ipa artifact
+      - name: Upload Fren-Pro-v2.0.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FREN-PRO-Invoice-ipa
-          path: ios/FREN-PRO-Invoice.ipa
+          name: Fren-Pro-v2.0-ipa
+          path: ios/Fren-Pro-v2.0.ipa
           retention-days: 90

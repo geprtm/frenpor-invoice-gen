@@ -1,33 +1,23 @@
 /* ============================================================================
-   FREN PRO — PHASE 5: DASHBOARD BERANDA v2 & ANALISIS KEUANGAN LENGKAP
-   (js/phase5-dashboard-analysis.js)
-   - Beranda v2: Filter periode (Semua/Hari/Minggu/Bulan/Tahun/Custom),
-     switcher Semua/Bisnis/Personal, 4 KPI clickable ke layar detail,
-     ringkasan rekening aktif, & Grafik Analisis Beranda tersinkron scope/periode
-   - Analisis Keuangan (#view-analysis): 7 metrik terpisah & akurat,
-     rasio pengeluaran, tren 6/12 bulan + tabel, donut & ranking kategori,
-     serta perbandingan Bisnis vs Personal
+   FREN PRO — ANALISIS OMSET & PEMASUKAN (js/phase5-dashboard-analysis.js)
+   - Fokus 100% pada pelacakan Omset Invoice, Pembayaran Invoice, & Pemasukan
+   - Tanpa pengeluaran, rekening/saldo, atau anggaran
    ============================================================================ */
 (function (global) {
     'use strict';
 
-    let appBridge = null; // { getHideNominal, getHomePeriod, setHomePeriod, getInvoices, getIncomes, switchScreen, renderHomeDashboard }
+    let appBridge = null;
 
     let homeState = {
-        scope: 'all',       // 'all' | 'business' | 'personal'
-        period: 'ALL',      // 'ALL' | 'TODAY' | 'WEEK' | 'MONTH' | 'YEAR' | 'CUSTOM'
-        startDate: '',
-        endDate: '',
+        period: 'ALL',      // 'ALL' | 'MONTH'
         chartMode: 'trend'  // 'trend' | 'category'
     };
 
     let analysisState = {
-        scope: 'all',       // 'all' | 'business' | 'personal'
         period: 'MONTH',    // 'MONTH' | 'TODAY' | 'WEEK' | 'YEAR' | 'ALL' | 'CUSTOM'
         startDate: '',
         endDate: '',
-        trendMonths: 6,     // 6 | 12
-        catType: 'expense'  // 'expense' | 'income'
+        trendMonths: 6      // 6 | 12
     };
 
     function esc(str) {
@@ -45,25 +35,21 @@
         return sign + 'Rp ' + Math.abs(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
     }
 
+    function haptic(style) {
+        if (typeof global.__fpHaptic === 'function') global.__fpHaptic(style || 'selection');
+    }
+
     function p2() {
         return global.FrenProPhase2 || null;
     }
 
-    function getFinanceInputs() {
+    function getInputs() {
         const mod = p2();
         return {
-            accounts: mod ? mod.getAccounts() : [],
-            transactions: mod ? mod.getTransactions() : [],
-            invoicePayments: mod ? mod.getInvoicePayments() : [],
-            legacyIncomes: appBridge && appBridge.getIncomes ? appBridge.getIncomes() : [],
-            invoices: appBridge && appBridge.getInvoices ? appBridge.getInvoices() : []
+            invoices: appBridge && appBridge.getInvoices ? appBridge.getInvoices() : [],
+            incomes: appBridge && appBridge.getIncomes ? appBridge.getIncomes() : [],
+            invoicePayments: mod ? mod.getInvoicePayments() : []
         };
-    }
-
-    function getScopeLabel(scope) {
-        if (scope === 'business') return 'Bisnis';
-        if (scope === 'personal') return 'Personal';
-        return 'Semua';
     }
 
     function getPeriodLabel(period, startDate, endDate) {
@@ -79,89 +65,140 @@
         }
     }
 
+    /**
+     * Hitung ringkasan khusus Omset & Pemasukan berdasarkan periode.
+     */
+    function computeRevenueSummary(period, customRange) {
+        const fin = global.FrenProFinance;
+        const { invoices, incomes, invoicePayments } = getInputs();
+        const now = new Date();
+        const todayISO = fin.formatDateISO(now);
+        const range = fin.resolveDateRange(period, customRange, now);
+
+        // 1. Invoice non-void terfilter periode
+        const allEnriched = fin.computeInvoiceMetrics(invoices, invoicePayments, todayISO);
+        const activeInvoices = allEnriched.filter((inv) => !inv.isVoid);
+        const periodInvoices = activeInvoices.filter((inv) => fin.inMonthRange(inv.reportMonth, range));
+
+        const invoiceOmzet = fin.roundMoney(periodInvoices.reduce((s, inv) => s + inv.grandTotal, 0));
+        const invoicePaid = fin.roundMoney(periodInvoices.reduce((s, inv) => s + inv.paidTotal, 0));
+        const invoiceReceivables = fin.roundMoney(periodInvoices.reduce((s, inv) => s + inv.remaining, 0));
+        const totalAllReceivables = fin.roundMoney(activeInvoices.reduce((s, inv) => s + inv.remaining, 0));
+        const paidCount = periodInvoices.filter((inv) => inv.status === 'paid').length;
+        const partialCount = periodInvoices.filter((inv) => inv.status === 'partial').length;
+        const unpaidCount = periodInvoices.filter((inv) => inv.status === 'unpaid' || inv.status === 'overdue').length;
+
+        // 2. Pemasukan manual (Input Pemasukan) terfilter periode
+        const periodIncomes = (incomes || []).filter((inc) => {
+            if (!inc) return false;
+            const d = fin.isValidISODate(inc.date)
+                ? inc.date
+                : fin.formatDateISO(inc.createdAt ? new Date(inc.createdAt) : now);
+            return fin.inDateRange(d, range);
+        });
+        const manualIncome = fin.roundMoney(periodIncomes.reduce((s, inc) => s + fin.toNum(inc.amount), 0));
+
+        // 3. Gabungan Total Omset & Kas Sudah Masuk
+        const totalOmset = fin.roundMoney(invoiceOmzet + manualIncome);
+        const totalReceived = fin.roundMoney(invoicePaid + manualIncome);
+        const collectionPct = invoiceOmzet > 0 ? fin.roundMoney((invoicePaid / invoiceOmzet) * 100) : 0;
+
+        // 4. Distribusi sumber omset (Omset Invoice + Kategori Pemasukan)
+        const sourceMap = new Map();
+        if (invoiceOmzet > 0) {
+            sourceMap.set('Omset Invoice', invoiceOmzet);
+        }
+        periodIncomes.forEach((inc) => {
+            const cat = (inc.category || 'Lainnya').trim() || 'Lainnya';
+            sourceMap.set(cat, fin.roundMoney((sourceMap.get(cat) || 0) + fin.toNum(inc.amount)));
+        });
+
+        const sources = Array.from(sourceMap.entries())
+            .map(([name, total]) => ({
+                name,
+                total,
+                sharePct: totalOmset > 0 ? fin.roundMoney((total / totalOmset) * 100) : 0
+            }))
+            .sort((a, b) => b.total - a.total);
+
+        return {
+            period,
+            range,
+            invoiceOmzet,
+            invoicePaid,
+            invoiceReceivables,
+            totalAllReceivables,
+            manualIncome,
+            totalOmset,
+            totalReceived,
+            collectionPct,
+            invoiceCount: periodInvoices.length,
+            incomeCount: periodIncomes.length,
+            paidCount,
+            partialCount,
+            unpaidCount,
+            sources
+        };
+    }
+
+    /**
+     * Hitung tren Omset bulanan N bulan terakhir (Omset Invoice + Pemasukan Lain).
+     */
+    function computeRevenueMonthlyTrends(monthsCount) {
+        const fin = global.FrenProFinance;
+        const { invoices, incomes, invoicePayments } = getInputs();
+        const count = Math.max(1, Math.min(24, Number(monthsCount) || 6));
+        const now = new Date();
+        const todayISO = fin.formatDateISO(now);
+
+        const buckets = [];
+        const bucketMap = new Map();
+        for (let i = count - 1; i >= 0; i--) {
+            const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+            const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+            const row = { monthKey: key, invoiceOmzet: 0, manualIncome: 0, totalOmset: 0 };
+            buckets.push(row);
+            bucketMap.set(key, row);
+        }
+
+        const enriched = fin.computeInvoiceMetrics(invoices, invoicePayments, todayISO);
+        enriched.forEach((inv) => {
+            if (inv.isVoid) return;
+            const mk = inv.reportMonth || '';
+            if (!bucketMap.has(mk)) return;
+            const b = bucketMap.get(mk);
+            b.invoiceOmzet = fin.roundMoney(b.invoiceOmzet + inv.grandTotal);
+            b.totalOmset = fin.roundMoney(b.invoiceOmzet + b.manualIncome);
+        });
+
+        (incomes || []).forEach((inc) => {
+            if (!inc) return;
+            const mk = inc.monthKey || String(inc.date || '').slice(0, 7);
+            if (!bucketMap.has(mk)) return;
+            const b = bucketMap.get(mk);
+            b.manualIncome = fin.roundMoney(b.manualIncome + fin.toNum(inc.amount));
+            b.totalOmset = fin.roundMoney(b.invoiceOmzet + b.manualIncome);
+        });
+
+        return buckets;
+    }
+
     /* =======================================================================
-       BERANDA v2: 4 KPI CLICKABLE, RINGKASAN REKENING & GRAFIK ANALISIS
+       KARTU GRAFIK ANALISIS OMSET DI BERANDA (#home-analysis-card)
        ======================================================================= */
     function renderHomeV2Widgets() {
         if (!global.FrenProFinance || !global.FrenProCharts) return;
 
         const hideNom = appBridge && appBridge.getHideNominal ? appBridge.getHideNominal() : false;
-        const data = getFinanceInputs();
-        const customRange = homeState.period === 'CUSTOM'
-            ? { startDate: homeState.startDate, endDate: homeState.endDate }
-            : null;
-
-        const summary = global.FrenProFinance.computeFinanceSummary(Object.assign({}, data, {
-            period: homeState.period,
-            customRange,
-            scope: homeState.scope
-        }));
-
+        const summary = computeRevenueSummary(homeState.period, null);
         const v = (n) => (hideNom ? 'Rp •••••' : fmtIDR(n));
 
-        // Sync active pills di Beranda v2
-        document.querySelectorAll('[data-home-scope]').forEach((btn) => {
-            btn.classList.toggle('active', btn.getAttribute('data-home-scope') === homeState.scope);
-        });
-        document.querySelectorAll('[data-home-period-v2]').forEach((btn) => {
-            btn.classList.toggle('active', btn.getAttribute('data-home-period-v2') === homeState.period);
-        });
-        const customRow = document.getElementById('home-custom-range-row');
-        if (customRow) customRow.classList.toggle('hidden', homeState.period !== 'CUSTOM');
-
-        // 4 KPI Cards clickable
-        const balEl = document.getElementById('home-kpi-balance');
-        const inEl = document.getElementById('home-kpi-cashin');
-        const expEl = document.getElementById('home-kpi-expense');
-        const recEl = document.getElementById('home-kpi-receivables');
-        if (balEl) balEl.textContent = v(summary.totalBalance);
-        if (inEl) inEl.textContent = v(summary.totalCashIn);
-        if (expEl) expEl.textContent = v(summary.totalExpense);
-        if (recEl) recEl.textContent = v(summary.totalReceivables);
-
-        const scopeBadge = document.getElementById('home-v2-scope-caption');
-        if (scopeBadge) {
-            scopeBadge.textContent = `${getScopeLabel(homeState.scope)} · ${getPeriodLabel(homeState.period, homeState.startDate, homeState.endDate)}`;
-        }
-
-        // Ringkasan Rekening Aktif di Beranda
-        const accStrip = document.getElementById('home-accounts-strip');
-        if (accStrip) {
-            const activeAccs = summary.accountBalances.filter((a) => a.isActive);
-            if (activeAccs.length === 0) {
-                accStrip.innerHTML = `
-                    <div class="rounded-[16px] bg-soft px-3.5 py-3 flex items-center justify-between gap-2">
-                        <span class="text-[11px] t-muted">Belum ada rekening aktif (${esc(getScopeLabel(homeState.scope))}).</span>
-                        <button type="button" data-go-screen="accounts" class="fp-chip-btn text-[10px] shrink-0">+ Tambah</button>
-                    </div>
-                `;
-            } else {
-                accStrip.innerHTML = `
-                    <div class="flex gap-2 overflow-x-auto no-scrollbar pb-0.5">
-                        ${activeAccs.slice(0, 8).map((a) => `
-                            <div data-go-screen="accounts" class="rounded-[16px] bg-soft px-3 py-2.5 min-w-[140px] shrink-0 cursor-pointer space-y-1">
-                                <div class="flex items-center justify-between gap-1.5">
-                                    <span class="text-[11px] font-bold t-primary truncate">${esc(a.name)}</span>
-                                    <span class="text-[8.5px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-subtle t-muted shrink-0">${a.workspaceScope === 'personal' ? 'PERS' : 'BISNIS'}</span>
-                                </div>
-                                <div class="text-[12.5px] font-extrabold ${a.currentBalance < 0 ? 't-red' : 't-primary'} truncate">${v(a.currentBalance)}</div>
-                            </div>
-                        `).join('')}
-                    </div>
-                `;
-            }
-        }
-
-        // Grafik Analisis di Beranda (#home-analysis-card) tersinkron penuh dengan Scope & Periode Beranda!
-        const anIn = document.getElementById('home-an-in');
-        const anOut = document.getElementById('home-an-out');
-        const anNet = document.getElementById('home-an-net');
-        if (anIn) anIn.textContent = v(summary.totalCashIn);
-        if (anOut) anOut.textContent = v(summary.totalExpense);
-        if (anNet) {
-            anNet.textContent = hideNom ? 'Rp •••••' : (summary.netCashFlow > 0 ? '+' : '') + fmtIDR(summary.netCashFlow);
-            anNet.className = 'text-[11.5px] font-extrabold mt-0.5 truncate ' + (summary.netCashFlow < 0 ? 't-red' : summary.netCashFlow > 0 ? 't-green' : 't-primary');
-        }
+        const anTotal = document.getElementById('home-an-in');
+        const anPaid = document.getElementById('home-an-paid');
+        const anRec = document.getElementById('home-an-rec');
+        if (anTotal) anTotal.textContent = v(summary.totalOmset);
+        if (anPaid) anPaid.textContent = v(summary.totalReceived);
+        if (anRec) anRec.textContent = v(summary.invoiceReceivables);
 
         document.querySelectorAll('[data-home-chart-mode]').forEach((btn) => {
             btn.classList.toggle('active', btn.getAttribute('data-home-chart-mode') === homeState.chartMode);
@@ -170,228 +207,163 @@
         const chartBody = document.getElementById('home-analysis-chart-body');
         if (chartBody) {
             if (homeState.chartMode === 'category') {
-                const topCats = summary.topExpenseCategories.length > 0
-                    ? summary.topExpenseCategories
-                    : summary.topIncomeCategories;
-                const sub = summary.topExpenseCategories.length > 0
-                    ? `Top Pengeluaran (${getScopeLabel(homeState.scope)})`
-                    : `Top Pemasukan (${getScopeLabel(homeState.scope)})`;
                 chartBody.innerHTML = `
-                    <div class="text-[10.5px] font-semibold t-muted mb-2">${esc(sub)}</div>
-                    ${global.FrenProCharts.renderCategoryDonutSVG(topCats, { hideNominal: hideNom })}
+                    <div class="text-[10.5px] font-semibold t-muted mb-2">Sumber Omset (${esc(getPeriodLabel(homeState.period))})</div>
+                    ${global.FrenProCharts.renderCategoryDonutSVG(summary.sources, { hideNominal: hideNom })}
                 `;
             } else {
-                const trends = global.FrenProFinance.computeMonthlyTrends(data.transactions, data.legacyIncomes, {
-                    months: 6,
-                    scope: homeState.scope
-                });
+                const trends = computeRevenueMonthlyTrends(6);
                 chartBody.innerHTML = `
                     <div class="flex items-center justify-between gap-2 mb-1">
-                        <span class="text-[10.5px] font-semibold t-muted">Tren 6 Bulan · ${esc(getScopeLabel(homeState.scope))}</span>
+                        <span class="text-[10.5px] font-semibold t-muted">Tren Omset 6 Bulan</span>
                         <div class="flex items-center gap-2.5 text-[9.5px] font-semibold t-muted">
-                            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full" style="background: var(--fp-green);"></span>Masuk</span>
-                            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full" style="background: var(--fp-text-primary); opacity: 0.72;"></span>Keluar</span>
+                            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full" style="background: var(--fp-text-primary); opacity: 0.85;"></span>Invoice</span>
+                            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full" style="background: var(--fp-green);"></span>Pemasukan</span>
                         </div>
                     </div>
-                    ${global.FrenProCharts.renderIncomeExpenseBarSVG(trends)}
+                    ${global.FrenProCharts.renderRevenueBarSVG(trends, { hideNominal: hideNom })}
                 `;
             }
         }
     }
 
     /* =======================================================================
-       LAYAR ANALISIS KEUANGAN LENGKAP (#view-analysis)
+       LAYAR ANALISIS OMSET LENGKAP (#view-analysis)
        ======================================================================= */
     function renderAnalysisScreen() {
         const container = document.getElementById('analysis-preview-body');
         if (!container || !global.FrenProFinance || !global.FrenProCharts) return;
 
         const hideNom = appBridge && appBridge.getHideNominal ? appBridge.getHideNominal() : false;
-        const data = getFinanceInputs();
         const customRange = analysisState.period === 'CUSTOM'
             ? { startDate: analysisState.startDate, endDate: analysisState.endDate }
             : null;
 
-        const summary = global.FrenProFinance.computeFinanceSummary(Object.assign({}, data, {
-            period: analysisState.period,
-            customRange,
-            scope: analysisState.scope
-        }));
-
-        const trends = global.FrenProFinance.computeMonthlyTrends(data.transactions, data.legacyIncomes, {
-            months: analysisState.trendMonths,
-            scope: analysisState.scope
-        });
-
+        const summary = computeRevenueSummary(analysisState.period, customRange);
+        const trends = computeRevenueMonthlyTrends(analysisState.trendMonths);
         const v = (n) => (hideNom ? 'Rp •••••' : fmtIDR(n));
 
-        // Sync control UI
-        document.querySelectorAll('[data-an-scope]').forEach((btn) => {
-            btn.classList.toggle('active', btn.getAttribute('data-an-scope') === analysisState.scope);
-        });
         const customRow = document.getElementById('an-custom-date-row');
         if (customRow) customRow.classList.toggle('hidden', analysisState.period !== 'CUSTOM');
 
-        // Health badge untuk Rasio Pengeluaran vs Kas Masuk
-        const ratio = Number(summary.expenseRatio) || 0;
-        const ratioClamped = Math.min(100, Math.max(0, ratio));
-        let ratioBadge = ['fp-badge-green', 'SEHAT'];
-        let ratioBarColor = 'var(--fp-green)';
-        if (ratio > 85) { ratioBadge = ['fp-badge-amber', 'TINGGI']; ratioBarColor = 'var(--fp-red)'; }
-        else if (ratio > 60) { ratioBadge = ['fp-badge-amber', 'WASPADA']; ratioBarColor = 'var(--fp-amber-text, #d97706)'; }
-        else if (summary.totalCashIn === 0 && summary.totalExpense > 0) { ratioBadge = ['fp-badge-amber', 'DEFISIT']; ratioBarColor = 'var(--fp-red)'; }
-
-        const catList = analysisState.catType === 'income' ? summary.topIncomeCategories : summary.topExpenseCategories;
-
-        // Perbandingan Bisnis vs Personal jika scope = 'all'
-        let comparisonHtml = '';
-        if (analysisState.scope === 'all') {
-            const biz = global.FrenProFinance.computeFinanceSummary(Object.assign({}, data, {
-                period: analysisState.period, customRange, scope: 'business'
-            }));
-            const pers = global.FrenProFinance.computeFinanceSummary(Object.assign({}, data, {
-                period: analysisState.period, customRange, scope: 'personal'
-            }));
-            comparisonHtml = `
-                <div class="fp-glass-card p-4 space-y-2.5">
-                    <div class="flex items-center justify-between">
-                        <span class="fp-font-pixel text-[9.5px] t-muted">PERBANDINGAN BISNIS VS PERSONAL</span>
-                        <span class="fp-badge fp-badge-mono">TERPISAH</span>
-                    </div>
-                    <div class="grid grid-cols-2 gap-2.5">
-                        <div class="rounded-[16px] bg-soft p-3 space-y-1.5">
-                            <span class="fp-badge fp-badge-mono">BISNIS</span>
-                            <div class="text-[10px] t-muted">Saldo Rekening</div>
-                            <div class="text-[13px] font-extrabold t-primary truncate">${v(biz.totalBalance)}</div>
-                            <div class="text-[10px] t-green">Masuk: ${v(biz.totalCashIn)}</div>
-                            <div class="text-[10px] t-red">Keluar: ${v(biz.totalExpense)}</div>
-                        </div>
-                        <div class="rounded-[16px] bg-soft p-3 space-y-1.5">
-                            <span class="fp-badge fp-badge-green">PERSONAL</span>
-                            <div class="text-[10px] t-muted">Saldo Rekening</div>
-                            <div class="text-[13px] font-extrabold t-primary truncate">${v(pers.totalBalance)}</div>
-                            <div class="text-[10px] t-green">Masuk: ${v(pers.totalCashIn)}</div>
-                            <div class="text-[10px] t-red">Keluar: ${v(pers.totalExpense)}</div>
-                        </div>
-                    </div>
-                </div>
-            `;
+        const collPct = Math.min(100, Math.max(0, Number(summary.collectionPct) || 0));
+        let collBadge = ['fp-badge-mono', 'BELUM ADA'];
+        if (summary.invoiceOmzet > 0) {
+            if (collPct >= 100) collBadge = ['fp-badge-green', 'LUNAS 100%'];
+            else if (collPct >= 60) collBadge = ['fp-badge-green', 'LANCAR'];
+            else collBadge = ['fp-badge-amber', 'MENUNGGU'];
         }
 
+        const totalMonthsWithRev = trends.filter((r) => r.totalOmset > 0).length;
+        const avgMonthlyOmset = totalMonthsWithRev > 0
+            ? Math.round(trends.reduce((s, r) => s + r.totalOmset, 0) / totalMonthsWithRev)
+            : 0;
+
         container.innerHTML = `
-            <!-- 7 METRIK KEUANGAN TERPISAH -->
-            <div class="fp-glass-hero p-4 space-y-3">
-                <div class="relative z-10 flex items-center justify-between gap-2">
-                    <div>
-                        <div class="text-[10px] font-semibold uppercase tracking-wider t-muted">Total Saldo Rekening (${esc(getScopeLabel(analysisState.scope))})</div>
-                        <div id="an-m-balance" class="fp-font-display fp-text-gradient text-[24px] leading-tight mt-0.5">${v(summary.totalBalance)}</div>
+            <!-- HERO TOTAL OMSET PERIODE -->
+            <div class="fp-glass-hero p-4 space-y-3.5">
+                <div class="relative z-10 flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                        <div class="text-[10px] font-semibold uppercase tracking-wider t-muted">Total Omset</div>
+                        <div id="an-m-total-omset" class="fp-font-display fp-text-gradient text-[25px] leading-tight mt-0.5 break-words">${v(summary.totalOmset)}</div>
+                        <div class="text-[10.5px] t-muted mt-1">${summary.invoiceCount} Invoice · ${summary.incomeCount} Pemasukan Lain</div>
                     </div>
-                    <span class="fp-badge fp-badge-mono shrink-0">${esc(getPeriodLabel(analysisState.period, analysisState.startDate, analysisState.endDate))}</span>
+                    <span class="fp-badge fp-badge-green shrink-0">${esc(getPeriodLabel(analysisState.period, analysisState.startDate, analysisState.endDate))}</span>
                 </div>
 
                 <div class="relative z-10 grid grid-cols-2 gap-2">
                     <div class="rounded-[15px] bg-soft p-2.5">
-                        <div class="text-[9.5px] font-semibold t-muted">Omzet Invoice (Tagihan)</div>
+                        <div class="text-[9.5px] font-semibold t-muted">Omset Invoice</div>
                         <div id="an-m-omzet" class="text-[13px] font-extrabold t-primary mt-0.5 truncate">${v(summary.invoiceOmzet)}</div>
                     </div>
                     <div class="rounded-[15px] bg-soft p-2.5">
-                        <div class="text-[9.5px] font-semibold t-muted">Invoice Masuk (Kas)</div>
-                        <div id="an-m-inv-paid" class="text-[13px] font-extrabold t-green mt-0.5 truncate">${v(summary.invoicePaidCash)}</div>
+                        <div class="text-[9.5px] font-semibold t-muted">Pemasukan Lain</div>
+                        <div id="an-m-noninv" class="text-[13px] font-extrabold t-green mt-0.5 truncate">${v(summary.manualIncome)}</div>
                     </div>
                     <div class="rounded-[15px] bg-soft p-2.5">
-                        <div class="text-[9.5px] font-semibold t-muted">Total Piutang</div>
-                        <div id="an-m-receivables" class="text-[13px] font-extrabold t-amber mt-0.5 truncate">${v(summary.totalReceivables)}</div>
+                        <div class="text-[9.5px] font-semibold t-muted">Invoice Terbayar</div>
+                        <div id="an-m-inv-paid" class="text-[13px] font-extrabold t-green mt-0.5 truncate">${v(summary.invoicePaid)}</div>
                     </div>
                     <div class="rounded-[15px] bg-soft p-2.5">
-                        <div class="text-[9.5px] font-semibold t-muted">Pemasukan Non-Invoice</div>
-                        <div id="an-m-noninv" class="text-[13px] font-extrabold t-green mt-0.5 truncate">${v(summary.nonInvoiceIncome)}</div>
-                    </div>
-                    <div class="rounded-[15px] bg-soft p-2.5">
-                        <div class="text-[9.5px] font-semibold t-muted">Total Pengeluaran</div>
-                        <div id="an-m-expense" class="text-[13px] font-extrabold t-red mt-0.5 truncate">${v(summary.totalExpense)}</div>
-                    </div>
-                    <div class="rounded-[15px] bg-soft p-2.5">
-                        <div class="text-[9.5px] font-semibold t-muted">Arus Kas / Laba Bersih</div>
-                        <div id="an-m-net" class="text-[13px] font-extrabold ${summary.netCashFlow < 0 ? 't-red' : summary.netCashFlow > 0 ? 't-green' : 't-primary'} mt-0.5 truncate">${hideNom ? 'Rp •••••' : (summary.netCashFlow > 0 ? '+' : '') + fmtIDR(summary.netCashFlow)}</div>
+                        <div class="text-[9.5px] font-semibold t-muted">Sisa Piutang</div>
+                        <div id="an-m-receivables" class="text-[13px] font-extrabold t-amber mt-0.5 truncate">${v(summary.invoiceReceivables)}</div>
                     </div>
                 </div>
-
-                ${summary.ownerDrawTotal > 0 ? `
-                    <div class="relative z-10 rounded-[12px] bg-soft px-3 py-2 text-[10.5px] t-secondary flex items-center justify-between gap-2">
-                        <span>Penarikan Pemilik (Prive — bukan beban)</span>
-                        <strong class="t-primary">${v(summary.ownerDrawTotal)}</strong>
-                    </div>
-                ` : ''}
             </div>
 
-            <!-- RASIO PENGELUARAN VS KAS MASUK -->
-            <div class="fp-glass-card p-4 space-y-2">
+            <!-- RASIO PELUNASAN INVOICE -->
+            <div class="fp-glass-card p-4 space-y-2.5">
                 <div class="flex items-center justify-between gap-2">
-                    <span class="fp-font-pixel text-[9.5px] t-muted">RASIO PENGELUARAN / KAS MASUK</span>
+                    <span class="fp-font-pixel text-[9.5px] t-muted">PROGRES PELUNASAN INVOICE</span>
                     <div class="flex items-center gap-1.5">
-                        <span id="an-m-ratio" class="text-[12px] font-extrabold t-primary">${ratio.toFixed(1)}%</span>
-                        <span class="fp-badge ${ratioBadge[0]}">${ratioBadge[1]}</span>
+                        <span class="text-[12px] font-extrabold t-primary">${collPct.toFixed(0)}%</span>
+                        <span class="fp-badge ${collBadge[0]}">${collBadge[1]}</span>
                     </div>
                 </div>
                 <div class="w-full h-2.5 rounded-full overflow-hidden" style="background: var(--fp-surface-subtle);">
-                    <div class="h-full rounded-full transition-all duration-300" style="width: ${ratioClamped.toFixed(1)}%; background: ${ratioBarColor};"></div>
+                    <div class="h-full rounded-full transition-all duration-300" style="width: ${collPct.toFixed(1)}%; background: var(--fp-green);"></div>
                 </div>
                 <div class="flex items-center justify-between text-[10px] t-muted">
-                    <span>Total Kas Masuk: ${v(summary.totalCashIn)}</span>
-                    <span>Total Keluar: ${v(summary.totalExpense)}</span>
+                    <span>Lunas: <strong class="t-green">${summary.paidCount}</strong> · Sebagian: <strong class="t-amber">${summary.partialCount}</strong></span>
+                    <span>Belum Bayar: <strong class="t-primary">${summary.unpaidCount}</strong></span>
                 </div>
             </div>
 
-            <!-- GRAFIK TREN BULANAN (6 / 12 BULAN) -->
+            <!-- GRAFIK TREN OMSET BULANAN (6 / 12 BULAN) -->
             <div class="fp-glass-card p-4 space-y-3">
                 <div class="flex items-center justify-between gap-2">
-                    <span class="fp-font-pixel text-[9.5px] t-muted">TREN ARUS KAS BULANAN</span>
-                    <div class="flex items-center p-0.5 rounded-full bg-subtle">
+                    <div>
+                        <span class="fp-font-pixel text-[9.5px] t-muted">TREN OMSET BULANAN</span>
+                        <div class="text-[10.5px] t-muted mt-0.5">Rata-rata: <strong class="t-primary">${v(avgMonthlyOmset)}</strong>/bln</div>
+                    </div>
+                    <div class="flex items-center p-0.5 rounded-full bg-subtle shrink-0">
                         <button type="button" class="fp-period-pill ${analysisState.trendMonths === 6 ? 'active' : ''}" data-an-months="6">6 Bln</button>
                         <button type="button" class="fp-period-pill ${analysisState.trendMonths === 12 ? 'active' : ''}" data-an-months="12">12 Bln</button>
                     </div>
                 </div>
-                ${global.FrenProCharts.renderIncomeExpenseBarSVG(trends)}
-                <div class="space-y-1 pt-1 border-t border-soft max-h-[168px] overflow-y-auto no-scrollbar">
+
+                <div class="flex items-center gap-3 text-[9.5px] font-semibold t-muted">
+                    <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full" style="background: var(--fp-text-primary); opacity: 0.85;"></span>Omset Invoice</span>
+                    <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full" style="background: var(--fp-green);"></span>Pemasukan Lain</span>
+                </div>
+
+                ${global.FrenProCharts.renderRevenueBarSVG(trends, { hideNominal: hideNom })}
+
+                <div class="space-y-1 pt-1.5 border-t border-soft max-h-[176px] overflow-y-auto no-scrollbar">
                     ${trends.slice().reverse().map((row) => `
-                        <div class="flex items-center justify-between text-[10.5px] py-1 px-2 rounded-[10px] bg-soft">
-                            <span class="font-bold t-primary w-14">${esc(row.monthKey)}</span>
-                            <span class="t-green truncate">+${hideNom ? '••••' : global.FrenProCharts.shortRp(row.income)}</span>
-                            <span class="t-red truncate">-${hideNom ? '••••' : global.FrenProCharts.shortRp(row.expense)}</span>
-                            <span class="font-bold ${row.net < 0 ? 't-red' : 't-primary'} text-right w-16 truncate">${hideNom ? '••••' : (row.net >= 0 ? '+' : '') + global.FrenProCharts.shortRp(row.net)}</span>
+                        <div class="flex items-center justify-between text-[10.5px] py-1.5 px-2.5 rounded-[10px] bg-soft gap-2">
+                            <span class="font-bold t-primary w-14 shrink-0">${esc(row.monthKey)}</span>
+                            <span class="t-secondary truncate">Inv: ${hideNom ? '••••' : global.FrenProCharts.shortRp(row.invoiceOmzet)}</span>
+                            <span class="t-green truncate">Lain: ${hideNom ? '••••' : global.FrenProCharts.shortRp(row.manualIncome)}</span>
+                            <span class="font-extrabold t-primary text-right shrink-0">${hideNom ? '••••' : global.FrenProCharts.shortRp(row.totalOmset)}</span>
                         </div>
                     `).join('')}
                 </div>
             </div>
 
-            <!-- DISTRIBUSI & RANKING KATEGORI -->
+            <!-- DISTRIBUSI SUMBER OMSET & KATEGORI PEMASUKAN -->
             <div class="fp-glass-card p-4 space-y-3">
                 <div class="flex items-center justify-between gap-2">
-                    <span class="fp-font-pixel text-[9.5px] t-muted">DISTRIBUSI KATEGORI</span>
-                    <div class="flex items-center p-0.5 rounded-full bg-subtle">
-                        <button type="button" class="fp-period-pill ${analysisState.catType === 'expense' ? 'active' : ''}" data-an-cat-type="expense">Pengeluaran</button>
-                        <button type="button" class="fp-period-pill ${analysisState.catType === 'income' ? 'active' : ''}" data-an-cat-type="income">Pemasukan</button>
-                    </div>
+                    <span class="fp-font-pixel text-[9.5px] t-muted">SUMBER OMSET &amp; PEMASUKAN</span>
+                    <span class="fp-badge fp-badge-green">OMSET</span>
                 </div>
-                ${global.FrenProCharts.renderCategoryDonutSVG(catList, { hideNominal: hideNom })}
-                ${catList.length > 0 ? `
-                    <div class="space-y-1.5 pt-2 border-t border-soft">
-                        ${catList.slice(0, 6).map((c) => `
+                ${global.FrenProCharts.renderCategoryDonutSVG(summary.sources, { hideNominal: hideNom })}
+                ${summary.sources.length > 0 ? `
+                    <div class="space-y-2 pt-2 border-t border-soft">
+                        ${summary.sources.slice(0, 6).map((c) => `
                             <div class="space-y-1">
                                 <div class="flex items-center justify-between text-[11px]">
                                     <span class="font-semibold t-primary truncate">${esc(c.name)}</span>
                                     <span class="font-bold t-secondary shrink-0">${v(c.total)} (${Math.round(c.sharePct)}%)</span>
                                 </div>
                                 <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--fp-surface-subtle);">
-                                    <div class="h-full rounded-full" style="width: ${Math.min(100, c.sharePct).toFixed(1)}%; background: var(--fp-text-primary); opacity: 0.78;"></div>
+                                    <div class="h-full rounded-full" style="width: ${Math.min(100, c.sharePct).toFixed(1)}%; background: ${c.name === 'Omset Invoice' ? 'var(--fp-text-primary)' : 'var(--fp-green)'}; opacity: 0.85;"></div>
                                 </div>
                             </div>
                         `).join('')}
                     </div>
                 ` : ''}
             </div>
-
-            ${comparisonHtml}
         `;
     }
 
@@ -401,88 +373,41 @@
     function init(bridge) {
         appBridge = bridge;
 
-        // Scope switcher di Beranda v2
-        document.querySelectorAll('[data-home-scope]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                homeState.scope = btn.getAttribute('data-home-scope');
-                renderHomeV2Widgets();
-            });
-        });
-
-        // Extended Period switcher di Beranda v2
-        document.querySelectorAll('[data-home-period-v2]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                homeState.period = btn.getAttribute('data-home-period-v2');
-                if (appBridge && appBridge.setHomePeriod && (homeState.period === 'ALL' || homeState.period === 'MONTH')) {
-                    appBridge.setHomePeriod(homeState.period);
-                }
-                renderHomeV2Widgets();
-            });
-        });
-
         const bindInput = (id, ev, fn) => {
             const el = document.getElementById(id);
             if (el) el.addEventListener(ev, fn);
         };
-        bindInput('home-custom-start', 'change', (e) => { homeState.startDate = e.target.value; renderHomeV2Widgets(); });
-        bindInput('home-custom-end', 'change', (e) => { homeState.endDate = e.target.value; renderHomeV2Widgets(); });
 
-        // Sinkron dengan tombol chart mode Beranda
         document.querySelectorAll('[data-home-chart-mode]').forEach((btn) => {
             btn.addEventListener('click', () => {
                 homeState.chartMode = btn.getAttribute('data-home-chart-mode');
+                haptic('selection');
                 renderHomeV2Widgets();
             });
         });
 
-        // Delegasi klik [data-go-screen] pada #home-accounts-strip & KPI cards
-        const homeEl = document.getElementById('view-home');
-        if (homeEl) {
-            homeEl.addEventListener('click', (e) => {
-                const target = e.target.closest('[data-home-nav]');
-                if (!target || !appBridge || !appBridge.switchScreen) return;
-                const dest = target.getAttribute('data-home-nav');
-                const sub = target.getAttribute('data-home-sub') || '';
-                appBridge.switchScreen(dest, sub || undefined);
-            });
-        }
-        const stripEl = document.getElementById('home-accounts-strip');
-        if (stripEl) {
-            stripEl.addEventListener('click', (e) => {
-                const go = e.target.closest('[data-go-screen]');
-                if (go && appBridge && appBridge.switchScreen) {
-                    appBridge.switchScreen(go.getAttribute('data-go-screen'));
-                }
+        const openAnBtn = document.getElementById('btn-home-open-analysis');
+        if (openAnBtn) {
+            openAnBtn.addEventListener('click', () => {
+                if (appBridge && appBridge.switchScreen) appBridge.switchScreen('analysis');
             });
         }
 
-        // Kontrol Filter di #view-analysis
-        document.querySelectorAll('[data-an-scope]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                analysisState.scope = btn.getAttribute('data-an-scope');
-                renderAnalysisScreen();
-            });
-        });
         bindInput('an-filter-period', 'change', (e) => {
             analysisState.period = e.target.value;
+            haptic('selection');
             renderAnalysisScreen();
         });
         bindInput('an-custom-start', 'change', (e) => { analysisState.startDate = e.target.value; renderAnalysisScreen(); });
         bindInput('an-custom-end', 'change', (e) => { analysisState.endDate = e.target.value; renderAnalysisScreen(); });
 
-        // Delegasi tombol dinamis di dalam #analysis-preview-body (6/12 bln, Pengeluaran/Pemasukan)
         const anBody = document.getElementById('analysis-preview-body');
         if (anBody) {
             anBody.addEventListener('click', (e) => {
                 const mBtn = e.target.closest('[data-an-months]');
                 if (mBtn) {
                     analysisState.trendMonths = Number(mBtn.getAttribute('data-an-months')) || 6;
-                    renderAnalysisScreen();
-                    return;
-                }
-                const cBtn = e.target.closest('[data-an-cat-type]');
-                if (cBtn) {
-                    analysisState.catType = cBtn.getAttribute('data-an-cat-type') === 'income' ? 'income' : 'expense';
+                    haptic('selection');
                     renderAnalysisScreen();
                 }
             });
